@@ -47,6 +47,8 @@ Changes, and why each one helps (or didn't):
 | After Part 1 | 6.86 Melem/s | 2.30 Melem/s | 1.22 Melem/s |
 | 1. `admissions` as an atomic | 18.40 Melem/s | 4.67 Melem/s | 3.20 Melem/s |
 | 2. Choose under the read lock | 52.74 Melem/s | 4.50 Melem/s | 2.52 Melem/s |
+| 3. Freer of two random clusters | 58.41 Melem/s | 5.94 Melem/s | 2.41 Melem/s |
+| Part 3 added (waiting) | 56.92 Melem/s | 4.89 Melem/s | 2.50 Melem/s |
 
 1. **`admissions` moved from a `Mutex<HashMap>` to an `AtomicU64` in `ClusterState`.**
    Every admission in every group took the same lock, built a `"group/cluster"` string and
@@ -61,10 +63,51 @@ Changes, and why each one helps (or didn't):
    one least-loaded cluster that every thread picks. My guess, not measured, is that the
    copying spaced those writes out. Kept because the code is simpler, the uncontended
    cost is much lower, and it closes a gap in INC-6.
+3. **Pick the freer of two random clusters, then fall back to the full scan.** Threads no
+   longer all update the `running` counter of one cluster. 4 threads got 32% faster; **16
+   threads did not change** (within noise), because something else limits them.
 
-Selection policy, and why:
+**What limits 16 threads is the `RwLock`.** Even a shared lock updates one reader count
+twice per call, from every thread. I checked with a throwaway copy where `try_acquire`
+reads an immutable snapshot with no lock (so `reload` does not work there): 65.2 Melem/s
+at 4 threads and 28.5 Melem/s at 16. **The 8.6 Melem/s target is not met yet.** Next step:
+split the lock into several, so that each thread reads through its own and `reload`
+updates all of them.
+
+Part 3 adds a fence and a read of `queued` to every release. That costs about 3% with one
+thread and 18% with 4, and nothing measurable with 16.
+
+Selection policy, and why: take two different random clusters and use the one with more
+free slots. If that fails, scan the group and take the least loaded, so `Busy` still means
+that a full scan found nothing. It reads 2 clusters instead of all and spreads threads
+out, yet load stays even: the most loaded cluster loses to any other it is paired with.
+With two clusters it is exactly least-loaded. Weak spot: pairs ignore cluster size, so in
+a group with very different caps a big cluster gets less than its share until the small
+ones fill up. Tests: `tests/selection.rs`.
 
 ## Part 3: Waiting for a slot
+
+Each group has one `WaitQueue`: a `queued` counter and a `tokio::sync::Notify`. It is kept
+across reloads, like the cluster state.
+
+- **No lost wakeups.** A waiter registers with `Notify` first and checks for a slot second.
+  The other way round, a slot freed between the two steps would wake nobody.
+- **Memory ordering.** A release writes `running` and then reads `queued`; a waiter writes
+  `queued` and then reads `running`. With `Relaxed` alone both could read old values, so
+  both sides have a `SeqCst` fence between the write and the read.
+- **Who wakes whom.** A dropped permit wakes one waiter. `set_max_running`, `reload` and
+  `reconcile` wake all, because several slots may have appeared. If the group was removed,
+  its waiters get `UnknownGroup`.
+- **Cancellation.** `queued` is decremented by a guard's `Drop`. If a waiter is cancelled
+  after being woken, `Notify` passes the wakeup to the next one.
+- **Not strictly fair.** A new `try_acquire` can take a freed slot before the woken waiter
+  does; the waiter then waits again and can time out under constant pressure. Strict order
+  would need a shared queue check on the hot path.
+
+Tests: `tests/waiting_extra.rs`. I also broke the code on purpose to check them. Checking
+before registering is caught in 10/10 debug runs and 5/10 release runs. **Removing the
+fences is not caught by any test**, so they rest on the argument above; the `RwLock` may
+be hiding the problem today. A `loom` model would be the right check.
 
 ## Part 4: Global admission across 6 pods
 
