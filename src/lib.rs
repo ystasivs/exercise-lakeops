@@ -8,8 +8,11 @@
 //!
 //! See README.md for the tasks.
 
+use std::cell::Cell;
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::future::Future;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -56,6 +59,8 @@ struct ClusterState {
     name: String,
     max_running: AtomicU64,
     running: AtomicU64,
+    /// Total queries ever admitted; only goes up.
+    admissions: AtomicU64,
 }
 
 impl ClusterState {
@@ -64,6 +69,7 @@ impl ClusterState {
             name: config.name.clone(),
             max_running: AtomicU64::new(config.max_running),
             running: AtomicU64::new(0),
+            admissions: AtomicU64::new(0),
         }
     }
 
@@ -75,17 +81,23 @@ impl ClusterState {
         self.max_running.load(Ordering::Relaxed)
     }
 
+    /// Free slots. Zero when `running` is above the cap, which is a normal state after
+    /// `set_max_running` lowers the cap of a busy cluster.
     fn available(&self) -> u64 {
-        self.max_running() - self.running()
+        self.max_running().saturating_sub(self.running())
     }
 
+    /// Take one slot, or return `false` if the cluster is full.
+    ///
+    /// The check and the increment must be one atomic step: with a separate load and
+    /// store, two threads can both take the last slot and only one gets counted.
+    /// `Relaxed` is enough because `running` guards no other memory.
     fn try_increment(&self) -> bool {
-        let current = self.running.load(Ordering::Relaxed);
-        if current >= self.max_running() {
-            return false;
-        }
-        self.running.store(current + 1, Ordering::Relaxed);
-        true
+        self.running
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current < self.max_running()).then_some(current + 1)
+            })
+            .is_ok()
     }
 
     fn decrement(&self) {
@@ -93,79 +105,100 @@ impl ClusterState {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Candidate {
-    name: String,
-    available: u64,
+/// Take a slot on the freer of two random clusters. `None` means that this pair did not
+/// work out, not that the group is full.
+///
+/// If every caller went for the least-loaded cluster, all threads would fight over one
+/// `running` counter. Random pairs spread them out and still avoid loaded clusters.
+fn take_from_random_pair(clusters: &[Arc<ClusterState>]) -> Option<&Arc<ClusterState>> {
+    if clusters.len() < 2 {
+        return None;
+    }
+    let (a, b) = random_pair(clusters.len());
+    let (a, b) = (&clusters[a], &clusters[b]);
+    let freer = if a.available() >= b.available() { a } else { b };
+    freer.try_increment().then_some(freer)
 }
 
-/// Least-loaded selection: the candidate with the most free slots wins.
-fn pick(candidates: &[Candidate]) -> Option<usize> {
-    candidates
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, c)| c.available)
-        .map(|(i, _)| i)
+/// Take a slot on the cluster with the most free slots. Losing the race for it says
+/// nothing about the others, so look again; `None` means a scan found no free slot.
+fn take_least_loaded(clusters: &[Arc<ClusterState>]) -> Option<&Arc<ClusterState>> {
+    loop {
+        let (state, free) = clusters
+            .iter()
+            .map(|c| (c, c.available()))
+            .max_by_key(|&(_, free)| free)?;
+        if free == 0 {
+            return None;
+        }
+        if state.try_increment() {
+            return Some(state);
+        }
+    }
 }
+
+/// Two different random indexes below `len`, which must be at least 2.
+fn random_pair(len: usize) -> (usize, usize) {
+    thread_local! {
+        // xorshift64 state: never zero, and seeded differently in every thread.
+        static RNG: Cell<u64> = Cell::new(RandomState::new().build_hasher().finish() | 1);
+    }
+    let random = RNG.with(|rng| {
+        let mut x = rng.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        rng.set(x);
+        x
+    });
+    // Scale each 32-bit half to its range; this avoids a division.
+    let scale = |half: u64, range: usize| ((half * range as u64) >> 32) as usize;
+    let a = scale(random & 0xffff_ffff, len);
+    let b = scale(random >> 32, len - 1);
+    // Skip over `a` so that the two always differ.
+    (a, if b >= a { b + 1 } else { b })
+}
+
+type Groups = HashMap<String, Vec<Arc<ClusterState>>>;
+/// Keyed by (group, cluster name).
+type KnownClusters = HashMap<(String, String), Arc<ClusterState>>;
 
 pub struct ClusterPool {
-    groups: RwLock<HashMap<String, Vec<Arc<ClusterState>>>>,
-    admissions: Mutex<HashMap<String, u64>>,
+    /// Clusters in the current config: the ones that take queries.
+    groups: RwLock<Groups>,
+    /// Every cluster seen since startup, including removed ones, so that its counters
+    /// survive a reload. Never touched by `try_acquire`. Lock it before `groups`.
+    known: Mutex<KnownClusters>,
 }
 
 impl ClusterPool {
     pub fn new(config: PoolConfig) -> Arc<Self> {
+        let mut known = KnownClusters::new();
         Arc::new(Self {
-            groups: RwLock::new(build_groups(&config)),
-            admissions: Mutex::new(HashMap::new()),
+            groups: RwLock::new(build_groups(&config, &mut known)),
+            known: Mutex::new(known),
         })
     }
 
-    fn clusters(&self, group: &str) -> Option<Vec<Arc<ClusterState>>> {
-        self.groups.read().unwrap().get(&group.to_string()).cloned()
-    }
-
     fn find(&self, group: &str, cluster: &str) -> Option<Arc<ClusterState>> {
-        self.clusters(group)?
-            .into_iter()
-            .find(|c| c.name == cluster)
+        let groups = self.groups.read().unwrap();
+        groups.get(group)?.iter().find(|c| c.name == cluster).cloned()
     }
 
-    /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
+    /// Admit one query to a lightly loaded cluster of `group`, or fail fast with `Busy`.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
-        let clusters = self.clusters(group).ok_or(AcquireError::UnknownGroup)?;
+        // Choose under the shared lock instead of copying the list: a copy bumps the
+        // reference count of every cluster, and all threads share those counts.
+        let groups = self.groups.read().unwrap();
+        let clusters = groups.get(group).ok_or(AcquireError::UnknownGroup)?;
 
-        let candidates: Vec<Candidate> = clusters
-            .iter()
-            .map(|c| Candidate {
-                name: c.name.clone(),
-                available: c.available(),
-            })
-            .filter(|c| c.available > 0)
-            .collect();
-
-        let chosen = pick(&candidates).ok_or(AcquireError::Busy)?;
-        let name = candidates[chosen].name.clone();
-        let state = clusters
-            .iter()
-            .find(|c| c.name == name)
+        let state = take_from_random_pair(clusters)
+            .or_else(|| take_least_loaded(clusters))
             .ok_or(AcquireError::Busy)?;
-
-        if !state.try_increment() {
-            return Err(AcquireError::Busy);
-        }
-
-        *self
-            .admissions
-            .lock()
-            .unwrap()
-            .entry(format!("{group}/{name}"))
-            .or_insert(0) += 1;
+        state.admissions.fetch_add(1, Ordering::Relaxed);
 
         Ok(Permit {
-            pool: Arc::clone(self),
-            group: group.to_string(),
-            cluster: name,
+            cluster: Arc::clone(state),
         })
     }
 
@@ -177,12 +210,6 @@ impl ClusterPool {
     ) -> Result<Permit, AcquireError> {
         let _ = (group, wait);
         todo!("Part 3")
-    }
-
-    fn release(&self, group: &str, cluster: &str) {
-        if let Some(state) = self.find(group, cluster) {
-            state.decrement();
-        }
     }
 
     /// Current running count for a cluster, or `None` if it is not in the current config.
@@ -198,12 +225,11 @@ impl ClusterPool {
 
     /// Total queries ever admitted to a cluster (a metric scraped by Prometheus).
     pub fn admissions(&self, group: &str, cluster: &str) -> u64 {
-        self.admissions
+        self.known
             .lock()
             .unwrap()
-            .get(&format!("{group}/{cluster}"))
-            .copied()
-            .unwrap_or(0)
+            .get(&(group.to_string(), cluster.to_string()))
+            .map_or(0, |c| c.admissions.load(Ordering::Relaxed))
     }
 
     /// Admin API: change a cluster's capacity at runtime.
@@ -218,7 +244,10 @@ impl ClusterPool {
     /// A cluster keeps its identity across reloads by (group, name). Clusters removed
     /// from the config take no new queries; clusters added to it take traffic at once.
     pub fn reload(&self, config: PoolConfig) {
-        *self.groups.write().unwrap() = build_groups(&config);
+        // Holding `known` until the swap is done keeps concurrent reloads in order.
+        let mut known = self.known.lock().unwrap();
+        let groups = build_groups(&config, &mut known);
+        *self.groups.write().unwrap() = groups;
     }
 
     /// Bonus: correct a cluster's running counter against the engine's own count.
@@ -235,31 +264,48 @@ impl ClusterPool {
     }
 }
 
-fn build_groups(config: &PoolConfig) -> HashMap<String, Vec<Arc<ClusterState>>> {
-    config
-        .groups
-        .iter()
-        .map(|(group, clusters)| {
-            let states = clusters.iter().map(|c| Arc::new(ClusterState::new(c))).collect();
-            (group.clone(), states)
-        })
-        .collect()
+/// Build the groups of `config`, reusing the state of every cluster already in `known`
+/// so that its counters carry over. Only the cap comes from the new config.
+fn build_groups(config: &PoolConfig, known: &mut KnownClusters) -> Groups {
+    let mut groups = Groups::new();
+    for (group, clusters) in &config.groups {
+        let states = clusters
+            .iter()
+            .map(|c| {
+                let state = known
+                    .entry((group.clone(), c.name.clone()))
+                    .or_insert_with(|| Arc::new(ClusterState::new(c)));
+                state.max_running.store(c.max_running, Ordering::Relaxed);
+                Arc::clone(state)
+            })
+            .collect();
+        groups.insert(group.clone(), states);
+    }
+    groups
 }
 
 /// Proof of admission. The holder may run one query on `cluster()`.
+///
+/// Dropping the permit gives the slot back, so a cancelled or panicking query cannot
+/// leak it. It holds the cluster it was counted on, not its name, so the decrement
+/// always hits the counter that was incremented.
 pub struct Permit {
-    pool: Arc<ClusterPool>,
-    group: String,
-    cluster: String,
+    cluster: Arc<ClusterState>,
 }
 
 impl Permit {
     pub fn cluster(&self) -> &str {
-        &self.cluster
+        &self.cluster.name
     }
 
     /// Give the slot back once the query has finished.
     pub fn release(self) {
-        self.pool.release(&self.group, &self.cluster);
+        // `self` is dropped here, and `Drop` does the work.
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.cluster.decrement();
     }
 }
